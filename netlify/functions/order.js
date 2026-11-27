@@ -3,85 +3,192 @@ const nodemailer = require("nodemailer");
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const clean = (v) => String(v || "").trim();
+const today = () =>
+  new Date().toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    timeZone: "Asia/Dubai",
+  });
 
-function page(title, body) {
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
-<style>body{margin:0;font:17px/1.5 Helvetica,Arial,sans-serif;background:#fff;color:#000}main{max-width:480px;margin:0 auto;padding:56px 24px}h1{font-size:28px;margin:0 0 16px}a{color:#000}</style></head>
-<body><main><h1>${esc(title)}</h1>${body}</main></body></html>`;
+function money(v) {
+  const s = clean(v);
+  const n = s.replace(/^AED\s*/i, "").replace(/,/g, "");
+  if (/^\d+(\.\d{1,2})?$/.test(n)) return { label: "AED " + Number(n).toFixed(2), value: Number(n) };
+  return { label: s, value: 0 };
 }
 
-function verify(token) {
-  const [body, sig] = String(token || "").split(".");
-  if (!body || !sig) return null;
-  const good = crypto.createHmac("sha256", process.env.SESSION_SECRET).update(body).digest("base64url");
-  if (sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return null;
-  try {
-    const data = JSON.parse(Buffer.from(body, "base64url").toString());
-    if (!data || !data.to || !data.orderNo) return null;
-    if (data.exp && Number(data.exp) < Date.now()) return null;
-    return data;
-  } catch {
-    return null;
+function res(statusCode, message, extra) {
+  return {
+    statusCode,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+    },
+    body: JSON.stringify({ message, ...(extra || {}) }),
+  };
+}
+
+function signReject(payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = crypto.createHmac("sha256", process.env.SESSION_SECRET).update(body).digest("base64url");
+  return body + "." + sig;
+}
+
+function transport() {
+  return nodemailer.createTransport({
+    host: "smtp.gmail.com",
+    port: 465,
+    secure: true,
+    auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD },
+  });
+}
+
+function buildCustomerConfirm(b, orderNo, date) {
+  const name = clean(b.name);
+  const hello = name ? `Hi ${name},` : "Hello,";
+  const items = Array.isArray(b.items) ? b.items : [];
+  const lines = [];
+  const tableRows = [];
+  let itemsTotal = 0;
+
+  items.forEach((it) => {
+    const title = clean(it.name || it.item);
+    const qty = clean(it.qty || it.quantity || "1");
+    const p = money(it.price);
+    lines.push(`${title} × ${qty} — ${p.label}`);
+    tableRows.push(`<tr><td>${esc(title)}</td><td>${esc(qty)}</td><td>${esc(p.label)}</td></tr>`);
+    itemsTotal += p.value * (parseInt(qty, 10) || 1);
+  });
+
+  const prio = money(b.priority);
+  const prep = money(b.prep);
+  if (prio.label) {
+    lines.push(`Priority delivery: ${prio.label}`);
+    tableRows.push(`<tr><td colspan="2">Priority delivery</td><td>${esc(prio.label)}</td></tr>`);
   }
+  if (prep.label) {
+    lines.push(`Preparation: ${prep.label}`);
+    tableRows.push(`<tr><td colspan="2">Preparation</td><td>${esc(prep.label)}</td></tr>`);
+  }
+
+  const totalNum = itemsTotal + prio.value + prep.value;
+  const total = money(b.total).label || "AED " + totalNum.toFixed(2);
+  const addr = [clean(b.address), clean(b.apartment)].filter(Boolean).join(", ");
+  const phone = clean(b.phone);
+
+  return {
+    subject: "Order Confirmation — 3D Hub",
+    text:
+      `${hello}\n\nThank you for your purchase at 3D Hub. We will ship your order as soon as possible.\n\n` +
+      `Receipt\nOrder number: #${orderNo}\nDate: ${date}\n` +
+      lines.join("\n") +
+      `\nTotal: ${total}\n` +
+      (addr ? `\nDelivery: ${addr}` : "") +
+      (phone ? `\nPhone: ${phone}` : "") +
+      `\n\nKind regards,\n3D Hub`,
+    html:
+      `<p>${esc(hello)}</p>` +
+      `<p>Thank you for your purchase at 3D Hub. We will ship your order as soon as possible.</p>` +
+      `<p><b>Receipt</b><br>Order number: #${esc(String(orderNo))}<br>Date: ${esc(date)}</p>` +
+      `<table cellpadding="6" style="border-collapse:collapse;border:1px solid #000">` +
+      `<tr><th align="left">Item</th><th align="left">Qty</th><th align="left">Price</th></tr>` +
+      tableRows.join("") +
+      `<tr><td colspan="2"><b>Total</b></td><td><b>${esc(total)}</b></td></tr></table>` +
+      (addr ? `<p><b>Delivery:</b> ${esc(addr)}</p>` : "") +
+      (phone ? `<p><b>Phone:</b> ${esc(phone)}</p>` : "") +
+      `<p>Kind regards,<br>3D Hub</p>`,
+  };
+}
+
+function buildOwnerNotify(b, orderNo, date, rejectUrl) {
+  const name = clean(b.name) || "—";
+  const email = clean(b.to || b.email);
+  const phone = clean(b.phone) || "—";
+  const addr = [clean(b.address), clean(b.apartment)].filter(Boolean).join(", ") || "—";
+  const items = Array.isArray(b.items) ? b.items : [];
+  const itemLines = items
+    .map((it) => `• ${clean(it.name || it.item)} × ${clean(it.qty || it.quantity || "1")} — ${money(it.price).label}`)
+    .join("\n");
+  const total = money(b.total).label || "—";
+
+  return {
+    subject: `New order #${orderNo} — 3D Hub`,
+    text:
+      `New order from the shop.\n\n` +
+      `Order #${orderNo}\nDate: ${date}\nCustomer: ${name}\nEmail: ${email}\nPhone: ${phone}\nAddress: ${addr}\n\n` +
+      `Items:\n${itemLines || "—"}\n` +
+      (money(b.priority).label ? `Priority: ${money(b.priority).label}\n` : "") +
+      (money(b.prep).label ? `Prep: ${money(b.prep).label}\n` : "") +
+      `Total: ${total}\n\n` +
+      `To reject this order and email the customer:\n${rejectUrl}\n`,
+    html:
+      `<p><b>New order from the shop</b></p>` +
+      `<p>Order <b>#${esc(String(orderNo))}</b><br>Date: ${esc(date)}<br>` +
+      `Customer: ${esc(name)}<br>Email: ${esc(email)}<br>Phone: ${esc(phone)}<br>Address: ${esc(addr)}</p>` +
+      `<pre style="font:14px/1.4 monospace;white-space:pre-wrap">${esc(itemLines || "—")}</pre>` +
+      `<p><b>Total: ${esc(total)}</b></p>` +
+      `<p><a href="${esc(rejectUrl)}" style="display:inline-block;padding:12px 18px;background:#000;color:#fff;text-decoration:none;font-weight:700">Reject order</a></p>` +
+      `<p style="color:#666;font-size:13px">Reject sends a rejection email to the customer. Only use if you cannot fulfil the order.</p>`,
+  };
 }
 
 exports.handler = async (event) => {
-  if (event.httpMethod !== "GET") {
-    return { statusCode: 405, body: "Method not allowed" };
+  if (event.httpMethod === "OPTIONS") return res(204, "ok");
+  if (event.httpMethod !== "POST") return res(405, "Method not allowed");
+
+  let b;
+  try {
+    b = JSON.parse(event.body || "{}");
+  } catch {
+    return res(400, "Invalid request.");
   }
 
-  const token = (event.queryStringParameters && event.queryStringParameters.t) || "";
-  const data = verify(token);
-  if (!data) {
-    return {
-      statusCode: 400,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
-      body: page("Link expired", "<p>This reject link is invalid or has expired.</p>"),
-    };
-  }
+  const secret = process.env.ORDER_SECRET || process.env.SESSION_SECRET;
+  if (!secret || clean(b.secret) !== secret) return res(401, "Unauthorized.");
 
-  const name = clean(data.name);
-  const hello = name ? `Hi ${name},` : "Hello,";
-  const orderNo = clean(data.orderNo);
-  const to = clean(data.to);
+  const to = clean(b.to || b.email);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return res(400, "Valid customer email required.");
 
-  const text =
-    `${hello}\n\nWe're sorry — we are unable to fulfil your order #${orderNo} from 3D Hub.\n\n` +
-    `If you already paid or have questions, reply to this email and we will help.\n\nKind regards,\n3D Hub`;
-  const html =
-    `<p>${esc(hello)}</p>` +
-    `<p>We're sorry — we are unable to fulfil your order <b>#${esc(orderNo)}</b> from 3D Hub.</p>` +
-    `<p>If you already paid or have questions, reply to this email and we will help.</p>` +
-    `<p>Kind regards,<br>3D Hub</p>`;
+  const items = Array.isArray(b.items) ? b.items.filter((it) => clean(it.name || it.item)) : [];
+  if (!items.length) return res(400, "Order needs at least one item.");
+
+  const orderNo = clean(b.orderNo) || String(Math.floor(1000 + Math.random() * 5000));
+  const date = today();
+  const site = (process.env.URL || "https://3dhubmail.netlify.app").replace(/\/$/, "");
+
+  const rejectToken = signReject({
+    to,
+    name: clean(b.name),
+    orderNo,
+    exp: Date.now() + 14 * 24 * 60 * 60 * 1000,
+  });
+  const rejectUrl = `${site}/.netlify/functions/reject?t=${encodeURIComponent(rejectToken)}`;
+
+  const customer = buildCustomerConfirm({ ...b, to }, orderNo, date);
+  const owner = buildOwnerNotify({ ...b, to }, orderNo, date, rejectUrl);
 
   try {
-    const t = nodemailer.createTransport({
-      host: "smtp.gmail.com",
-      port: 465,
-      secure: true,
-      auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD },
-    });
+    const t = transport();
     await t.sendMail({
       from: `"3D Hub" <${process.env.GMAIL_USER}>`,
       to,
-      subject: `Order #${orderNo} — unable to fulfil`,
-      text,
-      html,
+      subject: customer.subject,
+      text: customer.text,
+      html: customer.html,
     });
-    return {
-      statusCode: 200,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
-      body: page(
-        "Order rejected",
-        `<p>Rejection email sent to <b>${esc(to)}</b> for order <b>#${esc(orderNo)}</b>.</p>`
-      ),
-    };
+    await t.sendMail({
+      from: `"3D Hub Orders" <${process.env.GMAIL_USER}>`,
+      to: process.env.GMAIL_USER,
+      subject: owner.subject,
+      text: owner.text,
+      html: owner.html,
+    });
+    return res(200, "Order confirmed.", { orderNo });
   } catch (e) {
     console.error(e);
-    return {
-      statusCode: 500,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
-      body: page("Could not send", "<p>Email failed. Check Gmail settings in Netlify.</p>"),
-    };
+    return res(500, "Could not send the email. Check the Gmail settings.");
   }
 };
